@@ -131,10 +131,13 @@ A convenience script is provided for managing the daemon:
 - Downloads latest stats from configured site
 - Removes broken stats files (<300 bytes)
 - Sends status commands to p2pool console
-- Parses p2pool log files for share data
+- Parses p2pool log files for share data without loading the entire log into memory
 
 ### HashrateTask
 - Calculates hashrates for different time windows
+- Reads shares in batches to limit Python memory usage
+- Retries when it detects share-array trimming during a calculation; batch reads
+  are not an atomic snapshot of concurrent Redis changes
 - Updates Redis with hashrate data for all users
 - Maintains super user aggregate hashrates
 - Cleans up hashrate keys for inactive users
@@ -186,6 +189,8 @@ The daemon preserves all the functionality of the original scripts while providi
 1. **Redis Connection Errors**: Ensure Redis is running and accessible on the configured port
 2. **Permission Errors**: Ensure the daemon has read/write access to log directories and stats directories
 3. **Configuration Errors**: Use `--test` mode to validate configuration before running
+4. **High Memory Usage**: The cleaner can load share timestamps, and reward processing
+   can load entire share arrays. Check which task is running when memory spikes.
 
 ### Debugging
 

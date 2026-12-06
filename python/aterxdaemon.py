@@ -498,19 +498,18 @@ class ExporterTask(Task):
         """Extract shares data from log file"""
         try:
             # Equivalent to: grep "Your shares               = " $logfile | awk '{print "{\"shares\": " $4 ",\"uncles\": " substr($6,3) ",\"orphans\": " $8"}"'} | tail -1
+            result = None
             with open(logfile, 'r') as f:
-                lines = f.readlines()
-            
-            for line in reversed(lines):
-                if "Your shares               = " in line:
-                    parts = line.strip().split()
-                    if len(parts) >= 8:
-                        shares = parts[3]
-                        uncles = parts[5][2:]  # Remove first 2 characters
-                        orphans = parts[7]
-                        return f'{{"shares": {shares}, "uncles": {uncles}, "orphans": {orphans}}}'
-            
-            return None
+                for line in f:
+                    if "Your shares               = " in line:
+                        parts = line.strip().split()
+                        if len(parts) >= 8:
+                            shares = parts[3]
+                            uncles = parts[5][2:]  # Remove first 2 characters
+                            orphans = parts[7]
+                            result = f'{{"shares": {shares}, "uncles": {uncles}, "orphans": {orphans}}}'
+
+            return result
             
         except Exception as e:
             self.logger.error(f"Error extracting shares data: {e}")
@@ -520,16 +519,15 @@ class ExporterTask(Task):
         """Extract shares window from log file"""
         try:
             # Equivalent to: grep "Your shares po" $logfile | awk '{print $5}' | tail -1
+            result = None
             with open(logfile, 'r') as f:
-                lines = f.readlines()
-            
-            for line in reversed(lines):
-                if "Your shares po" in line:
-                    parts = line.strip().split()
-                    if len(parts) >= 5:
-                        return parts[4]
-            
-            return None
+                for line in f:
+                    if "Your shares po" in line:
+                        parts = line.strip().split()
+                        if len(parts) >= 5:
+                            result = parts[4]
+
+            return result
             
         except Exception as e:
             self.logger.error(f"Error extracting shares window: {e}")
@@ -559,37 +557,32 @@ class HashrateTask(Task):
                 3600: 0, 7200: 0, 21600: 0, 64800: 0
             }
             
-            # First pass: calculate total difficulty sum for all users in last 6 hours
-            total_6h_difficulty = self._calculate_total_6h_difficulty(keys, start)
-            
             # Get current P2Pool estimated reward for calculation
             current_p2pool_reward = self._get_current_p2pool_reward()
-            
+
+            total_6h_difficulty = 0
+            user_results = []
             for key in keys:
                 userkey = str(key[2:], 'utf-8')
-                shares = self._get_shares(userkey)
-                if shares:
-                    overall_hr = self._determine_hr(shares, start)
-                    
-                    # Calculate user's estimated reward allocation
-                    user_6h_difficulty = self._calculate_user_6h_difficulty(shares, start)
-                    user_est_reward = self._calculate_user_estimated_reward(
-                        user_6h_difficulty, total_6h_difficulty, current_p2pool_reward
-                    )
-                    
-                    # Add estimated reward to the hashrate record
-                    overall_hr['est_reward'] = user_est_reward
-                    
-                    self.redis_client.json().set(f"h_{userkey}", ".", overall_hr)
-                    for k in overall_hr.keys():
-                        if k != 'est_reward':  # Don't add est_reward to super totals
-                            super_overall_hr[k] += overall_hr[k]
+                result = self._calculate_share_stats(key, start)
+                if result is not None:
+                    overall_hr, user_6h_difficulty = result
+                    total_6h_difficulty += user_6h_difficulty
+                    user_results.append((userkey, overall_hr, user_6h_difficulty))
+
+            for userkey, overall_hr, user_6h_difficulty in user_results:
+                for k, hashrate in overall_hr.items():
+                    super_overall_hr[k] += hashrate
+                overall_hr['est_reward'] = self._calculate_user_estimated_reward(
+                    user_6h_difficulty, total_6h_difficulty, current_p2pool_reward
+                )
+                self.redis_client.json().set(f"h_{userkey}", ".", overall_hr)
             
             # Clean up hashrate keys for users with no shares
             h_keys = self.redis_client.keys("h_*")
             for key in h_keys:
                 userkey = str(key[2:], 'utf-8')
-                if not self._get_shares(userkey) and userkey != "super":
+                if userkey != "super" and not self.redis_client.json().arrlen(f"s_{userkey}"):
                     self.redis_client.delete(key)
             
             # Set super hashrate
@@ -600,59 +593,44 @@ class HashrateTask(Task):
         except Exception as e:
             self.logger.error(f"Error in hashrate task: {e}")
     
-    def _get_shares(self, user: str):
-        """Get shares for a user"""
-        shares = None
-        resp = self.redis_client.keys(f"s_{user}")
-        for key in resp:
-            shares = self.redis_client.json().get(key)
-        return shares
-    
-    def _determine_hr(self, shares, start_time):
-        """Calculate hashrate for different time buckets"""
-        buckets = {
-            120: 0, 300: 0, 600: 0, 1800: 0,
-            3600: 0, 7200: 0, 21600: 0, 64800: 0
-        }
-        hr = {}
-        
-        for i in reversed(range(len(shares))):
-            tdiff = (start_time - shares[i]['timestamp']) / 1000
-            for k in buckets.keys():
-                if tdiff < k:
-                    buckets[k] += shares[i]['diff']
-        
-        for k in buckets.keys():
-            hr[k] = floor(buckets[k] / k)
-        
-        return hr
-    
-    def _calculate_total_6h_difficulty(self, keys, start_time):
-        """Calculate total difficulty sum of all users' shares in last 6 hours"""
-        total_difficulty = 0
-        six_hours_ms = 6 * 60 * 60 * 1000  # 6 hours in milliseconds
-        
-        for key in keys:
-            userkey = str(key[2:], 'utf-8')
-            shares = self._get_shares(userkey)
-            if shares:
-                user_difficulty = self._calculate_user_6h_difficulty(shares, start_time)
-                total_difficulty += user_difficulty
-        
-        return total_difficulty
-    
-    def _calculate_user_6h_difficulty(self, shares, start_time):
-        """Calculate user's difficulty sum for shares in last 6 hours"""
-        user_difficulty = 0
-        six_hours_ms = 6 * 60 * 60 * 1000  # 6 hours in milliseconds
-        
-        for share in shares:
-            tdiff = start_time - share['timestamp']
-            # Include shares within last 6 hours
-            if tdiff < six_hours_ms:
-                user_difficulty += share['diff']
-        
-        return user_difficulty
+    def _calculate_share_stats(self, key, start_time):
+        """Calculate hashrates and six-hour difficulty using bounded share batches."""
+        batch_size = 5000
+        for attempt in range(3):
+            buckets = {
+                120: 0, 300: 0, 600: 0, 1800: 0,
+                3600: 0, 7200: 0, 21600: 0, 64800: 0
+            }
+            count = self.redis_client.json().arrlen(key)
+            if not count:
+                return None
+
+            user_6h_difficulty = 0
+            for start in range(0, count, batch_size):
+                end = min(start + batch_size, count)
+                shares = self.redis_client.json().get(key, f"$[{start}:{end}]")
+                if shares is None or len(shares) != end - start:
+                    break
+                if start == 0:
+                    first_shares = shares[:10]
+                for share in shares:
+                    age_ms = start_time - share['timestamp']
+                    age_seconds = age_ms / 1000
+                    for k in buckets:
+                        if age_seconds < k:
+                            buckets[k] += share['diff']
+                    if age_ms < 21600000:
+                        user_6h_difficulty += share['diff']
+                del shares
+            else:
+                # Cleaner trims the front, while new shares are appended at the end.
+                prefix = self.redis_client.json().get(key, f"$[0:{len(first_shares)}]")
+                if prefix == first_shares:
+                    return {k: floor(value / k) for k, value in buckets.items()}, user_6h_difficulty
+
+            self.logger.warning(f"Share array changed while reading {key!r}; attempt {attempt + 1}/3")
+
+        raise RuntimeError(f"Share array changed repeatedly while reading {key!r}")
     
     def _get_current_p2pool_reward(self):
         """Get current P2Pool estimated reward from stats"""
